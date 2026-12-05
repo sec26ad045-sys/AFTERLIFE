@@ -14,7 +14,7 @@ export class GitHubServiceError extends Error {
 }
 
 /**
- * Parses and validates a GitHub repository URL (`https://github.com/owner/repo`).
+ * Parses and validates a GitHub repository URL.
  */
 export function parseGitHubUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
@@ -40,6 +40,7 @@ export function parseGitHubUrl(rawUrl) {
   }
 
   const segments = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+
   if (segments.length !== 2) {
     throw new GitHubServiceError('URL must match https://github.com/<owner>/<repo>.', {
       code: 'INVALID_URL',
@@ -76,10 +77,13 @@ function extractRateLimit(headers) {
   }
 
   const resetEpoch = reset ? Number.parseInt(reset, 10) : null
+
   return {
     limit: limit !== null ? Number.parseInt(limit, 10) : null,
     remaining: remaining !== null ? Number.parseInt(remaining, 10) : null,
-    resetAt: Number.isFinite(resetEpoch) ? new Date(resetEpoch * 1000).toISOString() : null,
+    resetAt: Number.isFinite(resetEpoch)
+      ? new Date(resetEpoch * 1000).toISOString()
+      : null,
   }
 }
 
@@ -131,7 +135,9 @@ function pickLatestIsoTimestamp(candidates) {
 
   for (const value of candidates) {
     if (!value) continue
+
     const ms = Date.parse(value)
+
     if (Number.isFinite(ms) && (latestMs === null || ms > latestMs)) {
       latestMs = ms
       latestIso = new Date(ms).toISOString()
@@ -142,8 +148,7 @@ function pickLatestIsoTimestamp(candidates) {
 }
 
 /**
- * Creates a GitHub REST API client that fetches repository metadata and
- * latest activity without masking network or API errors as inactivity.
+ * Creates a GitHub REST API client.
  */
 export function createGitHubService({
   baseUrl = 'https://api.github.com',
@@ -172,6 +177,7 @@ export function createGitHubService({
     }
 
     let response
+
     try {
       response = await fetchImpl(`${normalizedBaseUrl}${endpoint}`, {
         method: 'GET',
@@ -180,6 +186,7 @@ export function createGitHubService({
       })
     } catch (error) {
       const isTimeout = error?.name === 'AbortError'
+
       throw new GitHubServiceError(
         isTimeout
           ? `GitHub API request timed out after ${timeoutMs}ms.`
@@ -195,13 +202,15 @@ export function createGitHubService({
 
     const rateLimit = extractRateLimit(response.headers)
 
-    let data = null
+    let data
+
     try {
       const text = await response.text()
       data = text ? JSON.parse(text) : null
     } catch (error) {
       if (!response.ok) {
         const classified = classifyHttpError(response.status, null, rateLimit)
+
         throw new GitHubServiceError(classified.message, {
           code: classified.code,
           statusCode: response.status,
@@ -219,11 +228,17 @@ export function createGitHubService({
     }
 
     if (allowStatuses.includes(response.status)) {
-      return { status: response.status, data, rateLimit, allowed: true }
+      return {
+        status: response.status,
+        data,
+        rateLimit,
+        allowed: true,
+      }
     }
 
     if (!response.ok) {
       const classified = classifyHttpError(response.status, data?.message, rateLimit)
+
       throw new GitHubServiceError(classified.message, {
         code: classified.code,
         statusCode: response.status,
@@ -231,73 +246,93 @@ export function createGitHubService({
       })
     }
 
-    return { status: response.status, data, rateLimit, allowed: false }
+    return {
+      status: response.status,
+      data,
+      rateLimit,
+      allowed: false,
+    }
   }
 
   return {
     parseGitHubUrl,
 
     /**
-     * Fetches repository metadata, latest commit, and recent public events.
-     * Throws GitHubServiceError on any API or network failure so callers
-     * can record ERROR status instead of falsely treating failures as inactivity.
+     * Fetches repository metadata, latest commit, and recent events.
      */
     async fetchRepositoryActivity(target) {
       const { owner, repo, canonicalUrl } =
         typeof target === 'string'
           ? parseGitHubUrl(target)
-          : parseGitHubUrl(target?.url || `https://github.com/${target?.owner}/${target?.repo}`)
+          : parseGitHubUrl(
+            target?.url || `https://github.com/${target?.owner}/${target?.repo}`,
+          )
 
       const encodedOwner = encodeURIComponent(owner)
       const encodedRepo = encodeURIComponent(repo)
 
-      const repoRes = await requestJson(`/repos/${encodedOwner}/${encodedRepo}`)
+      const repoRes = await requestJson(
+        `/repos/${encodedOwner}/${encodedRepo}`,
+      )
+
       const repoData = repoRes.data
 
       const [commitsRes, eventsRes] = await Promise.all([
-        // GitHub returns 409 for an empty repository with no commits yet.
-        requestJson(`/repos/${encodedOwner}/${encodedRepo}/commits?per_page=1`, {
-          allowStatuses: [409],
-        }),
-        requestJson(`/repos/${encodedOwner}/${encodedRepo}/events/public?per_page=5`, {
-          allowStatuses: [404],
-        }),
+        // GitHub returns 409 for an empty repository with no commits.
+        requestJson(
+          `/repos/${encodedOwner}/${encodedRepo}/commits?per_page=1`,
+          {
+            allowStatuses: [409],
+          },
+        ),
+
+        // Correct repository events endpoint.
+        requestJson(
+          `/repos/${encodedOwner}/${encodedRepo}/events?per_page=5`,
+          {
+            allowStatuses: [404],
+          },
+        ),
       ])
 
       const latestCommitRaw =
-        !commitsRes.allowed && Array.isArray(commitsRes.data) && commitsRes.data.length > 0
+        !commitsRes.allowed &&
+          Array.isArray(commitsRes.data) &&
+          commitsRes.data.length > 0
           ? commitsRes.data[0]
           : null
 
       const latestCommit = latestCommitRaw
         ? {
-            sha: latestCommitRaw.sha,
-            shortSha: latestCommitRaw.sha?.slice(0, 7) || null,
-            message: latestCommitRaw.commit?.message?.split('\n')[0] || '',
-            authorName:
-              latestCommitRaw.commit?.author?.name ||
-              latestCommitRaw.author?.login ||
-              null,
-            committedAt:
-              latestCommitRaw.commit?.committer?.date ||
-              latestCommitRaw.commit?.author?.date ||
-              null,
-            htmlUrl: latestCommitRaw.html_url || null,
-          }
+          sha: latestCommitRaw.sha,
+          shortSha: latestCommitRaw.sha?.slice(0, 7) || null,
+          message: latestCommitRaw.commit?.message?.split('\n')[0] || '',
+          authorName:
+            latestCommitRaw.commit?.author?.name ||
+            latestCommitRaw.author?.login ||
+            null,
+          committedAt:
+            latestCommitRaw.commit?.committer?.date ||
+            latestCommitRaw.commit?.author?.date ||
+            null,
+          htmlUrl: latestCommitRaw.html_url || null,
+        }
         : null
 
       const latestEventRaw =
-        !eventsRes.allowed && Array.isArray(eventsRes.data) && eventsRes.data.length > 0
+        !eventsRes.allowed &&
+          Array.isArray(eventsRes.data) &&
+          eventsRes.data.length > 0
           ? eventsRes.data[0]
           : null
 
       const latestEvent = latestEventRaw
         ? {
-            id: latestEventRaw.id || null,
-            type: latestEventRaw.type || null,
-            actor: latestEventRaw.actor?.login || null,
-            createdAt: latestEventRaw.created_at || null,
-          }
+          id: latestEventRaw.id || null,
+          type: latestEventRaw.type || null,
+          actor: latestEventRaw.actor?.login || null,
+          createdAt: latestEventRaw.created_at || null,
+        }
         : null
 
       const repoInfo = {
@@ -331,7 +366,10 @@ export function createGitHubService({
         latestCommit,
         latestEvent,
         lastActivityAt,
-        rateLimit: eventsRes.rateLimit || commitsRes.rateLimit || repoRes.rateLimit,
+        rateLimit:
+          eventsRes.rateLimit ||
+          commitsRes.rateLimit ||
+          repoRes.rateLimit,
         checkedAt: new Date().toISOString(),
       }
     },

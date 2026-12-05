@@ -1,97 +1,363 @@
-
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import './App.css'
+import {
+  deleteProject,
+  fetchHealth,
+  fetchMonitoringSummary,
+  fetchProjects,
+  recordProjectHeartbeat,
+  registerProject,
+  triggerMonitoringCheck,
+} from './services/monitoringApi.js'
+
+const NAVIGATION = [
+  { name: 'Overview', icon: '◫' },
+  { name: 'Projects', icon: '⌘' },
+  { name: 'Digital Will', icon: '◇' },
+  { name: 'Guardians', icon: '♧' },
+  { name: 'Succession', icon: '↗' },
+]
+
+const GITHUB_URL_PATTERN = /^https:\/\/github\.com\/[^/]+\/[^/]+(\.git)?\/?$/
+
+function formatDateTime(isoString) {
+  if (!isoString) {
+    return 'Never'
+  }
+  const date = new Date(isoString)
+  if (Number.isNaN(date.getTime())) {
+    return 'Unknown'
+  }
+  return date.toLocaleString()
+}
+
+function formatInactivity(days) {
+  if (days === null || days === undefined) {
+    return 'No activity recorded'
+  }
+  if (days < 1) {
+    return '< 1 day ago'
+  }
+  const rounded = Math.round(days * 10) / 10
+  return `${rounded} ${rounded === 1 ? 'day' : 'days'} ago`
+}
+
+function getStatusClass(status) {
+  switch (status) {
+    case 'ACTIVE':
+      return 'status-active'
+    case 'WARNING':
+      return 'status-warning'
+    case 'INACTIVE':
+      return 'status-inactive'
+    case 'ERROR':
+      return 'status-error'
+    default:
+      return ''
+  }
+}
+
+function getTimelineTitle(eventType) {
+  switch (eventType) {
+    case 'PROJECT_REGISTERED':
+      return 'Project registered'
+    case 'GITHUB_CHECK':
+      return 'GitHub activity checked'
+    case 'MANUAL_HEARTBEAT':
+      return 'Maintainer heartbeat recorded'
+    case 'CHECK_ERROR':
+      return 'Monitoring check error'
+    default:
+      return 'Monitoring event'
+  }
+}
 
 function App() {
   const [activeTab, setActiveTab] = useState('Overview')
   const [projects, setProjects] = useState([])
+  const [summary, setSummary] = useState(null)
+  const [health, setHealth] = useState(null)
+
+  const [isLoading, setIsLoading] = useState(true)
+  const [isCheckingAll, setIsCheckingAll] = useState(false)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [busyProjects, setBusyProjects] = useState({})
+  const [errorMessage, setErrorMessage] = useState('')
+  const [formError, setFormError] = useState('')
+
   const [projectName, setProjectName] = useState('')
   const [githubUrl, setGithubUrl] = useState('')
+  const [inactivityThresholdDays, setInactivityThresholdDays] = useState('90')
   const [showForm, setShowForm] = useState(false)
+  const [heartbeatNotes, setHeartbeatNotes] = useState({})
 
-  const navigation = [
-    { name: 'Overview', icon: '◫' },
-    { name: 'Projects', icon: '⌘' },
-    { name: 'Digital Will', icon: '◇' },
-    { name: 'Guardians', icon: '♧' },
-    { name: 'Succession', icon: '↗' },
-  ]
+  const refreshDashboard = useCallback(async () => {
+    const [projectsData, summaryData, healthData] = await Promise.all([
+      fetchProjects(),
+      fetchMonitoringSummary(15),
+      fetchHealth(),
+    ])
 
-  const addProject = (e) => {
+    setProjects(Array.isArray(projectsData?.projects) ? projectsData.projects : [])
+    setSummary(summaryData || null)
+    setHealth(healthData || null)
+    setErrorMessage('')
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadInitial() {
+      try {
+        const [projectsData, summaryData, healthData] = await Promise.all([
+          fetchProjects(),
+          fetchMonitoringSummary(15),
+          fetchHealth(),
+        ])
+
+        if (cancelled) return
+        setProjects(Array.isArray(projectsData?.projects) ? projectsData.projects : [])
+        setSummary(summaryData || null)
+        setHealth(healthData || null)
+        setErrorMessage('')
+      } catch (error) {
+        if (cancelled) return
+        setHealth(null)
+        setErrorMessage(error.message || 'Failed to load monitoring data.')
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false)
+        }
+      }
+    }
+
+    loadInitial()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const handleRetryLoad = async () => {
+    setIsLoading(true)
+    try {
+      await refreshDashboard()
+    } catch (error) {
+      setHealth(null)
+      setErrorMessage(error.message || 'Failed to load monitoring data.')
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const setProjectBusy = (projectId, action) => {
+    setBusyProjects((prev) => {
+      if (!action) {
+        const next = { ...prev }
+        delete next[projectId]
+        return next
+      }
+      return { ...prev, [projectId]: action }
+    })
+  }
+
+  const addProject = async (e) => {
     e.preventDefault()
+    setFormError('')
+    setErrorMessage('')
 
     const name = projectName.trim()
     const url = githubUrl.trim()
+    const threshold = inactivityThresholdDays.trim()
 
     if (!name || !url) {
-      alert('Please fill in all fields.')
+      setFormError('Please fill in project name and GitHub repository URL.')
       return
     }
 
-    if (!/^https:\/\/github\.com\/[^/]+\/[^/]+\/?$/.test(url)) {
-      alert('Please enter a valid GitHub repository URL.')
+    if (!GITHUB_URL_PATTERN.test(url)) {
+      setFormError('Please enter a valid GitHub repository URL (https://github.com/owner/repo).')
       return
     }
 
-    setProjects([
-      ...projects,
-      {
-        id: Date.now(),
+    if (threshold !== '') {
+      const parsed = Number(threshold)
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
+        setFormError('Inactivity threshold must be a whole number between 1 and 3650 days.')
+        return
+      }
+    }
+
+    setIsSubmitting(true)
+    try {
+      await registerProject({
         name,
         url,
-      },
-    ])
-
-    setProjectName('')
-    setGithubUrl('')
-    setShowForm(false)
+        inactivityThresholdDays: threshold === '' ? undefined : Number(threshold),
+      })
+      setProjectName('')
+      setGithubUrl('')
+      setInactivityThresholdDays('90')
+      setShowForm(false)
+      await refreshDashboard()
+    } catch (error) {
+      setFormError(error.message || 'Failed to register project.')
+    } finally {
+      setIsSubmitting(false)
+    }
   }
+
+  const handleDeleteProject = async (project) => {
+    setErrorMessage('')
+    setProjectBusy(project.id, 'delete')
+    try {
+      await deleteProject(project.id)
+      await refreshDashboard()
+    } catch (error) {
+      setErrorMessage(error.message || `Failed to delete ${project.name}.`)
+    } finally {
+      setProjectBusy(project.id, null)
+    }
+  }
+
+  const handleRecordHeartbeat = async (project) => {
+    setErrorMessage('')
+    setProjectBusy(project.id, 'heartbeat')
+    try {
+      const note = (heartbeatNotes[project.id] || '').trim()
+      await recordProjectHeartbeat(project.id, note)
+      setHeartbeatNotes((prev) => {
+        const next = { ...prev }
+        delete next[project.id]
+        return next
+      })
+      await refreshDashboard()
+    } catch (error) {
+      setErrorMessage(error.message || `Failed to record heartbeat for ${project.name}.`)
+    } finally {
+      setProjectBusy(project.id, null)
+    }
+  }
+
+  const handleCheckNow = async (projectId = null) => {
+    setErrorMessage('')
+    if (projectId) {
+      setProjectBusy(projectId, 'check')
+    } else {
+      setIsCheckingAll(true)
+    }
+
+    try {
+      await triggerMonitoringCheck(projectId)
+      await refreshDashboard()
+    } catch (error) {
+      setErrorMessage(error.message || 'Monitoring check failed.')
+    } finally {
+      if (projectId) {
+        setProjectBusy(projectId, null)
+      } else {
+        setIsCheckingAll(false)
+      }
+    }
+  }
+
+  const counts = summary?.counts || {
+    total: projects.length,
+    active: projects.filter((p) => p.status === 'ACTIVE').length,
+    warning: projects.filter((p) => p.status === 'WARNING').length,
+    inactive: projects.filter((p) => p.status === 'INACTIVE').length,
+    error: projects.filter((p) => p.status === 'ERROR').length,
+  }
+
+  const recentHistory = summary?.recentHistory || []
 
   const renderProjects = () => (
     <div className="project-content">
       <div className="project-toolbar">
         <div>
           <h3>Registered Projects</h3>
-          <p>Manage your protected open-source projects.</p>
+          <p>Manage your protected open-source projects and monitoring signals.</p>
         </div>
 
-        <button
-          className="primary-btn"
-          onClick={() => setShowForm(!showForm)}
-        >
-          {showForm ? 'Cancel' : '+ Add Project'}
-        </button>
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={() => handleCheckNow(null)}
+            disabled={isCheckingAll || projects.length === 0 || isLoading}
+          >
+            {isCheckingAll ? 'Checking...' : 'Check Now'}
+          </button>
+
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() => {
+              setShowForm(!showForm)
+              setFormError('')
+            }}
+          >
+            {showForm ? 'Cancel' : '+ Add Project'}
+          </button>
+        </div>
       </div>
 
       {showForm && (
-        <form className="project-form" onSubmit={addProject}>
+        <form className="project-form" onSubmit={addProject} noValidate>
           <h3>Register a new project</h3>
 
-          <label>Project Name</label>
+          {formError && (
+            <div className="inline-error" role="alert">
+              {formError}
+            </div>
+          )}
+
+          <label htmlFor="project-name">Project Name</label>
           <input
+            id="project-name"
             type="text"
             placeholder="Enter project name"
             value={projectName}
             onChange={(e) => setProjectName(e.target.value)}
+            disabled={isSubmitting}
             required
           />
 
-          <label>GitHub Repository URL</label>
+          <label htmlFor="github-url">GitHub Repository URL</label>
           <input
+            id="github-url"
             type="url"
             placeholder="https://github.com/username/repository"
             value={githubUrl}
             onChange={(e) => setGithubUrl(e.target.value)}
+            disabled={isSubmitting}
             required
           />
 
-          <button type="submit" className="primary-btn">
-            Register Project →
+          <label htmlFor="inactivity-days">Inactivity Threshold (Days)</label>
+          <input
+            id="inactivity-days"
+            type="number"
+            min="1"
+            max="3650"
+            placeholder="90"
+            value={inactivityThresholdDays}
+            onChange={(e) => setInactivityThresholdDays(e.target.value)}
+            disabled={isSubmitting}
+          />
+
+          <button type="submit" className="primary-btn" disabled={isSubmitting}>
+            {isSubmitting ? 'Registering...' : 'Register Project →'}
           </button>
         </form>
       )}
 
-      {projects.length === 0 ? (
+      {isLoading && projects.length === 0 ? (
+        <div className="empty-state loading-state">
+          <div className="empty-icon">⌘</div>
+          <h3>Loading monitored projects...</h3>
+          <p>Fetching repository activity and heartbeat records from the backend.</p>
+        </div>
+      ) : projects.length === 0 ? (
         <div className="empty-state">
           <div className="empty-icon">⌘</div>
           <h3>No projects registered yet</h3>
@@ -101,6 +367,7 @@ function App() {
           </p>
           {!showForm && (
             <button
+              type="button"
               className="primary-btn"
               onClick={() => setShowForm(true)}
             >
@@ -110,17 +377,109 @@ function App() {
         </div>
       ) : (
         <div className="registered-projects">
-          {projects.map((project) => (
-            <div className="registered-card" key={project.id}>
-              <div>
-                <h3>{project.name}</h3>
-                <a href={project.url} target="_blank" rel="noreferrer">
-                  {project.url}
-                </a>
+          {projects.map((project) => {
+            const busyAction = busyProjects[project.id]
+            const isBusy = Boolean(busyAction) || isCheckingAll
+            const githubError = project.githubSignal?.error
+            const latestCommit = project.githubSignal?.latestCommit
+
+            return (
+              <div className="registered-card" key={project.id}>
+                <div className="card-header">
+                  <div>
+                    <h3>{project.name}</h3>
+                    <a href={project.url} target="_blank" rel="noreferrer">
+                      {project.owner}/{project.repo}
+                    </a>
+                  </div>
+                  <span className={`tag status-badge ${getStatusClass(project.status)}`}>
+                    {project.status || 'UNKNOWN'}
+                  </span>
+                </div>
+
+                {githubError && (
+                  <div className="signal-error" role="alert">
+                    <strong>GitHub check error ({githubError.code}):</strong>{' '}
+                    {githubError.message} — API errors are never treated as inactivity.
+                  </div>
+                )}
+
+                <div className="signal-grid">
+                  <div className="signal-box">
+                    <span className="signal-label">GITHUB REPOSITORY ACTIVITY</span>
+                    <strong>{formatDateTime(project.githubSignal?.lastActivityAt)}</strong>
+                    <small>
+                      {latestCommit
+                        ? `Commit ${latestCommit.shortSha}: ${latestCommit.message}`
+                        : `Last checked: ${formatDateTime(project.githubSignal?.lastCheckedAt)}`}
+                    </small>
+                  </div>
+
+                  <div className="signal-box">
+                    <span className="signal-label">MANUAL MAINTAINER HEARTBEAT</span>
+                    <strong>{formatDateTime(project.maintainerHeartbeat?.lastHeartbeatAt)}</strong>
+                    <small>
+                      Check-ins: {project.maintainerHeartbeat?.totalHeartbeats ?? 0}
+                      {project.maintainerHeartbeat?.note
+                        ? ` · "${project.maintainerHeartbeat.note}"`
+                        : ''}
+                    </small>
+                  </div>
+
+                  <div className="signal-box">
+                    <span className="signal-label">EFFECTIVE INACTIVITY</span>
+                    <strong>{formatInactivity(project.inactivityDays)}</strong>
+                    <small>Threshold: {project.inactivityThresholdDays} days</small>
+                  </div>
+                </div>
+
+                <div className="card-actions">
+                  <input
+                    type="text"
+                    className="heartbeat-input"
+                    placeholder="Optional heartbeat note..."
+                    maxLength={500}
+                    value={heartbeatNotes[project.id] || ''}
+                    onChange={(e) =>
+                      setHeartbeatNotes((prev) => ({
+                        ...prev,
+                        [project.id]: e.target.value,
+                      }))
+                    }
+                    disabled={isBusy}
+                    aria-label={`Heartbeat note for ${project.name}`}
+                  />
+
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => handleRecordHeartbeat(project)}
+                    disabled={isBusy}
+                  >
+                    {busyAction === 'heartbeat' ? 'Recording...' : 'Record Heartbeat'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => handleCheckNow(project.id)}
+                    disabled={isBusy}
+                  >
+                    {busyAction === 'check' ? 'Checking...' : 'Check Now'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="danger-btn"
+                    onClick={() => handleDeleteProject(project)}
+                    disabled={isBusy}
+                  >
+                    {busyAction === 'delete' ? 'Deleting...' : 'Delete'}
+                  </button>
+                </div>
               </div>
-              <span className="tag">REGISTERED</span>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>
@@ -140,9 +499,10 @@ function App() {
         <p className="menu-label">WORKSPACE</p>
 
         <nav>
-          {navigation.map((item) => (
+          {NAVIGATION.map((item) => (
             <button
               key={item.name}
+              type="button"
               className={
                 activeTab === item.name
                   ? 'nav-item active'
@@ -151,6 +511,7 @@ function App() {
               onClick={() => {
                 setActiveTab(item.name)
                 setShowForm(false)
+                setFormError('')
               }}
             >
               <span>{item.icon}</span>
@@ -160,10 +521,22 @@ function App() {
         </nav>
 
         <div className="sidebar-bottom">
-          <div className="status-dot"></div>
+          <div className={`status-dot ${health ? 'online' : 'offline'}`}></div>
           <span>Protocol Status</span>
-          <strong>Standby</strong>
-          <p>Version 0.2.0 · Local</p>
+          <strong>
+            {isLoading
+              ? 'Connecting'
+              : health
+                ? health.scheduler?.active
+                  ? 'Monitoring'
+                  : 'Connected'
+                : 'Offline'}
+          </strong>
+          <p>
+            {health
+              ? `Port ${health.port} · ${health.scheduler?.schedule || 'Manual'}`
+              : 'Version 0.2.0 · Offline'}
+          </p>
         </div>
       </aside>
 
@@ -176,8 +549,12 @@ function App() {
             </span>
           </div>
           <div className="top-status">
-            <span className="live-dot"></span>
-            SYSTEM INITIALIZED
+            <span className={`live-dot ${health ? 'online' : 'offline'}`}></span>
+            {isLoading
+              ? 'CONNECTING TO BACKEND...'
+              : health
+                ? 'MONITORING INITIALIZED'
+                : 'BACKEND OFFLINE'}
           </div>
         </header>
 
@@ -200,8 +577,12 @@ function App() {
         <section className="stats">
           <div className="stat-card">
             <span>MONITORED PROJECTS</span>
-            <h2>{projects.length.toString().padStart(2, '0')}</h2>
-            <p>Registered projects</p>
+            <h2>{counts.total.toString().padStart(2, '0')}</h2>
+            <p>
+              {counts.total === 0
+                ? 'Registered projects'
+                : `${counts.active} active · ${counts.warning} warning · ${counts.inactive} inactive · ${counts.error} error`}
+            </p>
           </div>
 
           <div className="stat-card">
@@ -223,6 +604,24 @@ function App() {
           </div>
         </section>
 
+        {errorMessage && (
+          <div className="error-banner" role="alert">
+            <span>{errorMessage}</span>
+            <div className="banner-actions">
+              <button type="button" className="secondary-btn" onClick={handleRetryLoad}>
+                Retry
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => setErrorMessage('')}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         <section className="content-grid">
           <div className="panel project-panel">
             {activeTab === 'Overview' ? (
@@ -232,22 +631,42 @@ function App() {
                     <p className="eyebrow">YOUR WORKSPACE</p>
                     <h2>Overview</h2>
                   </div>
-                  <span className="tag">INITIALIZED</span>
+                  <span className={`tag ${health ? 'status-active' : 'status-error'}`}>
+                    {isLoading ? 'CONNECTING' : health ? 'ONLINE' : 'OFFLINE'}
+                  </span>
                 </div>
 
                 <div className="empty-state">
                   <div className="empty-icon">⌘</div>
-                  <h3>Your continuity journey starts here.</h3>
+                  <h3>
+                    {counts.total === 0
+                      ? 'Your continuity journey starts here.'
+                      : `${counts.total} monitored ${counts.total === 1 ? 'project' : 'projects'} tracked`}
+                  </h3>
                   <p>
-                    Register an open-source project to begin
-                    building its succession plan.
+                    {counts.total === 0
+                      ? 'Register an open-source project to begin building its succession plan.'
+                      : `Active: ${counts.active} · Warning: ${counts.warning} · Inactive: ${counts.inactive} · Error: ${counts.error}. Last sweep: ${formatDateTime(summary?.scheduler?.lastSweepAt)}.`}
                   </p>
-                  <button
-                    className="primary-btn"
-                    onClick={() => setActiveTab('Projects')}
-                  >
-                    Explore Projects →
-                  </button>
+                  <div className="overview-actions">
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => setActiveTab('Projects')}
+                    >
+                      Explore Projects →
+                    </button>
+                    {counts.total > 0 && (
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        onClick={() => handleCheckNow(null)}
+                        disabled={isCheckingAll}
+                      >
+                        {isCheckingAll ? 'Checking...' : 'Check Now'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </>
             ) : activeTab === 'Projects' ? (
@@ -288,25 +707,42 @@ function App() {
                 </div>
               </div>
 
-              {projects.map((project) => (
-                <div className="timeline-item" key={project.id}>
-                  <span className="timeline-dot purple"></span>
+              <div className="timeline-item">
+                <span className={`timeline-dot ${health ? 'purple' : ''}`}></span>
+                <div>
+                  <h4>Heartbeat monitoring</h4>
+                  <p>
+                    {health
+                      ? `Backend connected (${health.scheduler?.schedule || 'manual'}) · Last sweep: ${formatDateTime(summary?.scheduler?.lastSweepAt)}`
+                      : 'Backend unreachable at http://localhost:5000/api'}
+                  </p>
+                  <small>{health ? 'ONLINE' : 'OFFLINE'}</small>
+                </div>
+              </div>
+
+              {recentHistory.map((entry) => (
+                <div className="timeline-item" key={entry.id}>
+                  <span
+                    className={`timeline-dot ${
+                      entry.status === 'ERROR'
+                        ? 'red'
+                        : entry.status === 'WARNING' || entry.status === 'INACTIVE'
+                          ? 'amber'
+                          : 'purple'
+                    }`}
+                  ></span>
                   <div>
-                    <h4>Project registered</h4>
-                    <p>{project.name}</p>
-                    <small>JUST NOW</small>
+                    <h4>{getTimelineTitle(entry.eventType)}</h4>
+                    <p>
+                      {entry.projectName ? `${entry.projectName} — ` : ''}
+                      {entry.message}
+                    </p>
+                    <small>
+                      {entry.status} · {formatDateTime(entry.timestamp)}
+                    </small>
                   </div>
                 </div>
               ))}
-
-              <div className="timeline-item">
-                <span className="timeline-dot"></span>
-                <div>
-                  <h4>Heartbeat monitoring</h4>
-                  <p>Awaiting monitoring integration</p>
-                  <small>PENDING</small>
-                </div>
-              </div>
 
               <div className="timeline-item">
                 <span className="timeline-dot"></span>

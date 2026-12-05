@@ -66,7 +66,9 @@ export function createMonitoringStore({
         state = createInitialState()
         await persistState(state)
       } else {
-        throw new Error(`Failed to load monitoring store at ${filePath}: ${error.message}`)
+        throw new Error(`Failed to load monitoring store at ${filePath}: ${error.message}`, {
+          cause: error,
+        })
       }
     }
 
